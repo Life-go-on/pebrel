@@ -4,12 +4,16 @@ import os
 from pathlib import Path
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from urllib.parse import quote
+
+from scripts.conformance import posix_process
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "pebrel_app/res/shell"
 # Hosted runners ship group/world-writable fpath directories; a native compinit would
@@ -64,10 +68,11 @@ class ShellSession:
         return self.wait(marker)
 
     def close(self) -> None:
-        if self.process.poll() is None:
-            self.process.kill()
-        self.process.wait(timeout=5)
-        os.close(self.master)
+        if self.master != -1:
+            os.close(self.master)
+            self.master = -1
+        if self.process.returncode is None:
+            posix_process.stop_group(self.process, force=True, timeout=5)
 
 
 @unittest.skipUnless(os.name == "posix", "requires Unix PTYs")
@@ -76,6 +81,42 @@ class ShellIntegrationTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory(prefix="nebula-shell-test-")
         self.addCleanup(self.temporary.cleanup)
         self.home = Path(self.temporary.name)
+
+    def test_close_releases_a_child_still_holding_the_pty(self) -> None:
+        import socket
+
+        # The extra connection witnesses the child's exit even after the PTY closes.
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            listener.settimeout(5)
+            child = "import socket,sys; s=socket.create_connection(('127.0.0.1',int(sys.argv[1]))); s.recv(1)"
+            env = {"PYTHON": sys.executable, "CHILD": child, "PORT": str(listener.getsockname()[1])}
+            session = ShellSession("/bin/sh", self.home, ["-c", '"$PYTHON" -c "$CHILD" "$PORT" & wait'], env)
+            self.addCleanup(session.close)
+            peer, _ = listener.accept()
+            with peer:
+                peer.settimeout(2)
+                session.close()
+                self.assertEqual(peer.recv(1), b"")
+
+    def test_close_accepts_a_denied_signal_only_after_the_group_is_gone(self) -> None:
+        for leader_status, live, succeeds in ((0, [], True), (None, [41], False), (0, [42], False)):
+            with self.subTest(leader=leader_status, live=live):
+                session = ShellSession.__new__(ShellSession)
+                session.master = -1
+                session.process = mock.Mock(pid=41, returncode=None)
+                with mock.patch.object(os, "killpg", side_effect=PermissionError()) as send, \
+                     mock.patch.object(posix_process, "poll_exit", return_value=leader_status), \
+                     mock.patch.object(posix_process, "_live_group_members", return_value=live):
+                    if succeeds:
+                        session.close()
+                        session.process.wait.assert_called_once()
+                    else:
+                        with self.assertRaises(PermissionError):
+                            session.close()
+                        session.process.wait.assert_not_called()
+                send.assert_called_once_with(41, signal.SIGKILL)
 
     def start(self, shell: str, rc: str = "", original_zdotdir: Path | None = None,
               user_files: bool = True, global_rcs: bool = False, profile: str = "",
