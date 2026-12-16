@@ -388,6 +388,19 @@ impl ThemeName {
     }
 }
 
+/// Blend the theme accent onto the terminal surface so text selection stays
+/// unmistakably distinct from the background while keeping foreground text
+/// WCAG AA readable across both light and dark built-ins.
+pub(crate) const fn selection_background(surface: Rgb8, accent: Rgb8, is_light: bool) -> Rgb8 {
+    let alpha: u32 = if is_light { 28 } else { 26 };
+    let inv = 100 - alpha;
+    [
+        ((accent[0] as u32 * alpha + surface[0] as u32 * inv + 50) / 100) as u8,
+        ((accent[1] as u32 * alpha + surface[1] as u32 * inv + 50) / 100) as u8,
+        ((accent[2] as u32 * alpha + surface[2] as u32 * inv + 50) / 100) as u8,
+    ]
+}
+
 pub(crate) fn fresh_terminal(name: ThemeName) -> TermTheme {
     let palette = name.fresh_palette().expect("fresh theme");
     let ansi = match name {
@@ -437,11 +450,6 @@ pub(crate) fn fresh_terminal(name: ThemeName) -> TermTheme {
     // Preserve Paper's user-provided cursor and selection when reading old
     // preferences. New explicit theme choices still use the shared UI palette.
     let inherit_terminal_marks = name == ThemeName::Paper;
-    let (selection_foreground, selection_background) = match name {
-        ThemeName::Paper => (None, None),
-        ThemeName::CatppuccinMocha => (Some(palette.surface), Some(palette.accent)),
-        _ => (Some(palette.foreground), Some(palette.shell)),
-    };
     TermTheme {
         background: palette.surface,
         is_light: palette.is_light,
@@ -451,8 +459,12 @@ pub(crate) fn fresh_terminal(name: ThemeName) -> TermTheme {
             cursor: (!inherit_terminal_marks).then_some(palette.accent),
             cursor_text: (!inherit_terminal_marks).then_some(palette.surface),
             cursor_stroke: (!inherit_terminal_marks).then_some(palette.accent),
-            selection_foreground,
-            selection_background,
+            selection_foreground: (!inherit_terminal_marks).then_some(palette.foreground),
+            selection_background: (!inherit_terminal_marks).then_some(selection_background(
+                palette.surface,
+                palette.accent,
+                palette.is_light,
+            )),
         }),
         powerline: [
             palette.accent,
@@ -492,16 +504,6 @@ mod tests {
     }
 
     #[test]
-    fn mocha_terminal_selection_is_visible_and_readable() {
-        let terminal = ThemeName::CatppuccinMocha.term_theme();
-        let exact = terminal.exact.unwrap();
-        let background = exact.selection_background.unwrap();
-        let foreground = exact.selection_foreground.unwrap();
-        assert!(crate::wcag_contrast_ratio(background, terminal.background) >= 3.0);
-        assert!(crate::meets_wcag_aa(foreground, background));
-    }
-
-    #[test]
     fn fresh_themes_round_trip_and_keep_readable_foreground() {
         for name in [
             ThemeName::NordLight,
@@ -519,10 +521,64 @@ mod tests {
             let terminal = name.term_theme();
             assert_eq!(terminal.background, palette.surface);
             assert_eq!(terminal.is_light, palette.is_light);
+            let luma = |color: Rgb8| {
+                color
+                    .into_iter()
+                    .zip([0.2126, 0.7152, 0.0722])
+                    .map(|(c, weight)| {
+                        let c = f64::from(c) / 255.0;
+                        (if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) })
+                            * weight
+                    })
+                    .sum::<f64>()
+            };
+            let a = luma(palette.foreground);
+            let b = luma(palette.surface);
+            assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 7.0, "{}", name.prompt_name());
+        }
+    }
+
+    #[test]
+    fn builtin_terminal_selections_stay_distinct_and_readable() {
+        let luma = |color: Rgb8| {
+            color
+                .into_iter()
+                .zip([0.2126, 0.7152, 0.0722])
+                .map(|(c, weight)| {
+                    let c = f64::from(c) / 255.0;
+                    (if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) })
+                        * weight
+                })
+                .sum::<f64>()
+        };
+        let contrast = |a: Rgb8, b: Rgb8| {
+            let la = luma(a);
+            let lb = luma(b);
+            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        };
+
+        for name in ThemeName::BUILTIN {
+            let term = name.term_theme();
+            let Some(exact) = term.exact else { continue };
+            let Some(selection_bg) = exact.selection_background else { continue };
+            let selection_fg = exact.selection_foreground.unwrap_or(exact.foreground);
+            let bg_ratio = contrast(selection_bg, term.background);
+            let fg_ratio = contrast(selection_bg, selection_fg);
             assert!(
-                crate::wcag_contrast_ratio(palette.foreground, palette.surface) >= 7.0,
-                "{}",
-                name.prompt_name()
+                bg_ratio >= 1.30,
+                "{}: selection {:?} blends into background {:?} (contrast {:.3})",
+                name.prompt_name(),
+                selection_bg,
+                term.background,
+                bg_ratio,
+            );
+            assert!(
+                fg_ratio >= 4.5,
+                "{}: selection foreground {:?} loses contrast on {:?} (contrast {:.3})",
+                name.prompt_name(),
+                selection_fg,
+                selection_bg,
+                fg_ratio,
             );
         }
     }

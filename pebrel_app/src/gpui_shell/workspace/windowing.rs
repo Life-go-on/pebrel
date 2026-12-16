@@ -26,7 +26,9 @@ mod quick_window;
 #[cfg(not(windows))]
 #[path = "windowing/quick_window_unix.rs"]
 mod quick_window;
-pub(super) use quick_window::{observe_window_bounds, quick_terminal_bounds_changed};
+pub(super) use quick_window::{
+    observe_window_bounds, quick_terminal_bounds_changed, quick_terminal_hidden,
+};
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -419,7 +421,7 @@ fn open_workspace_window_with_visibility(
                 cx,
             )
         });
-        workspace.update(cx, |workspace, _| workspace.window_hidden = start_hidden);
+        workspace.update(cx, |workspace, cx| workspace.set_window_hidden(start_hidden, cx));
         if runtime_window_id == 1
             && let Ok(path) = std::env::var("PEBREL_GPUI_OPEN_DOC")
             && !path.is_empty()
@@ -1249,7 +1251,7 @@ pub(crate) fn focus_notification(pane_id: Option<u64>, cx: &mut App) {
             if let Some(meta) = workspace.tab_meta.get_mut(tab_ix) {
                 meta.has_bell = false;
             }
-            workspace.reveal_active_tab();
+            workspace.reveal_active_tab(cx);
             workspace.focus_active(window, cx);
             workspace.sync_side_panel_to_active(true, cx);
             cx.notify();
@@ -1339,11 +1341,6 @@ pub(crate) fn autosave_tick(cx: &mut App) {
         log::warn!("Session checkpoint: {error}");
         return;
     }
-    if let Some(count) = ready_update_windows(cx)
-        && crate::update_download::handoff::acknowledge_restore(count)
-    {
-        cx.global_mut::<WindowRegistry>().update_restore_windows = None;
-    }
 }
 
 fn combined_session(
@@ -1385,7 +1382,20 @@ fn combined_session(
 fn save_combined_session(cx: &mut App, clean: bool) -> std::io::Result<()> {
     let session = combined_session(None, cx);
     let reason = if clean { SaveReason::Quit } else { SaveReason::Checkpoint };
-    cx.global_mut::<WindowRegistry>().session_persistence.save(session, reason)
+    persist_session_snapshot(session, reason, cx)
+}
+
+fn persist_session_snapshot(
+    session: Option<crate::session::Session>,
+    reason: SaveReason,
+    cx: &mut App,
+) -> std::io::Result<()> {
+    cx.global_mut::<WindowRegistry>().session_persistence.save(session, reason)?;
+    // 关闭和退出也必须确认票据，避免在下一次定时保存前退出时重放旧布局。
+    if cx.global::<WindowRegistry>().session_persistence.has_durable_current_snapshot() {
+        update_recovery::acknowledge_saved_update(cx);
+    }
+    Ok(())
 }
 
 pub(super) fn save_current_window_session(
@@ -1402,7 +1412,7 @@ pub(super) fn save_current_window_session(
     }
     session.window = Some(startup_geometry::capture_window(window, cx));
     let session = combined_session(Some((runtime_window_id, session)), cx);
-    cx.global_mut::<WindowRegistry>().session_persistence.save(session, reason)
+    persist_session_snapshot(session, reason, cx)
 }
 
 pub(crate) fn move_tab_to_new_window(payload: CrossWindowTabDrag, cx: &mut App) {
@@ -1502,9 +1512,7 @@ pub(crate) fn close_empty_workspace_window(
             session.window = Some(startup_geometry::capture_window(window, cx));
             session
         });
-        if let Err(error) =
-            cx.global_mut::<WindowRegistry>().session_persistence.save(Some(session), reason)
-        {
+        if let Err(error) = persist_session_snapshot(Some(session), reason, cx) {
             log::warn!("Could not save empty workspace: {error}");
         }
     }
@@ -1578,7 +1586,7 @@ impl NebulaWorkspace {
                     if source.tabs.is_empty() && source.settings_tab_open {
                         source.open_settings(source_window, cx);
                     }
-                    source.reveal_active_tab();
+                    source.reveal_active_tab(cx);
                     source.focus_active(source_window, cx);
                     source.sync_side_panel_to_active(true, cx);
                     cx.notify();
@@ -1668,7 +1676,7 @@ impl NebulaWorkspace {
             self.active = at;
         }
         self.cross_window_dock = None;
-        self.reveal_active_tab();
+        self.reveal_active_tab(cx);
         self.focus_active(window, cx);
         self.sync_side_panel_to_active(true, cx);
         cx.notify();
