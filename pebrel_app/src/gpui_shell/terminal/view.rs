@@ -5,6 +5,7 @@ mod activity_tests;
 mod agent_activity;
 mod application_mouse;
 mod broadcast;
+mod claude_composer;
 mod completion;
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod completion_native_tests;
@@ -1604,7 +1605,10 @@ impl TerminalView {
         // Tab、Esc、Home、Ctrl+C……）一律作废本行镜像与提示，宁缺毋滥。
         self.track_encoded_key(ks, &mode, cx);
 
-        if let Some(bytes) = keymap::encode_for_program(ks, &mode, self.running_program.as_deref())
+        if let Some(bytes) =
+            keymap::encode_for_program(ks, &mode, self.running_program.as_deref(), || {
+                self.claude_composer_owns_cursor()
+            })
         {
             keymap::trace_enter(ks, &mode, &bytes);
             self.write_user_key(ks.clone(), bytes, cx);

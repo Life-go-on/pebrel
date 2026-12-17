@@ -145,6 +145,7 @@ pub(super) fn encode_for_program(
     ks: &Keystroke,
     mode: &TermMode,
     program: Option<&str>,
+    claude_composer_focused: impl FnOnce() -> bool,
 ) -> Option<Vec<u8>> {
     if is_shift_enter(ks)
         && let Some(sequence) =
@@ -152,7 +153,7 @@ pub(super) fn encode_for_program(
     {
         Some(sequence.to_vec())
     } else {
-        encode(ks, mode)
+        encode_with_program(ks, mode, program, claude_composer_focused)
     }
 }
 
@@ -277,36 +278,50 @@ pub(super) fn is_native_window_shortcut(ks: &Keystroke) -> bool {
 
 /// 返回 `None` 表示这次按键交给系统窗口处理或 IME/文本输入路径。
 pub fn encode(ks: &Keystroke, mode: &TermMode) -> Option<Vec<u8>> {
+    encode_with_program(ks, mode, None, || false)
+}
+
+fn encode_with_program(
+    ks: &Keystroke,
+    mode: &TermMode,
+    program: Option<&str>,
+    claude_composer_focused: impl FnOnce() -> bool,
+) -> Option<Vec<u8>> {
+    use crate::ai_agents::AgentKind;
+
     if is_native_window_shortcut(ks) {
         return None;
     }
     let mods = &ks.modifiers;
 
-    // Apply shell line editing only to the primary screen's legacy protocol.
-    // Fullscreen applications and negotiated keyboard modes keep their own keys.
-    if crate::platform::Platform::current() == crate::platform::Platform::MacOS
-        && !mode.intersects(TermMode::ALT_SCREEN | TermMode::KITTY_KEYBOARD_PROTOCOL)
-        && mods.platform
+    // Fullscreen apps keep their keys unless the active cursor belongs to the
+    // Claude Code composer. A pane's program label can outlive its input owner.
+    let alternate_screen = mode.contains(TermMode::ALT_SCREEN);
+    let kitty = mode.intersects(TermMode::KITTY_KEYBOARD_PROTOCOL);
+    if mods.platform
         && !mods.control
         && !mods.alt
         && !mods.shift
         && !mods.function
-    {
-        let key = match ks.key.as_str() {
-            "left" => "a",
-            "right" => "e",
-            _ => "",
-        };
-        if !key.is_empty() {
-            return encode(
-                &Keystroke {
-                    modifiers: gpui::Modifiers { control: true, ..Default::default() },
-                    key: key.to_owned(),
-                    key_char: None,
-                },
-                mode,
-            );
+        && crate::platform::Platform::current() == crate::platform::Platform::MacOS
+        && let Some(key) = match ks.key.as_str() {
+            "left" => Some("a"),
+            "right" => Some("e"),
+            _ => None,
         }
+        && ((!alternate_screen && !kitty)
+            || (kitty
+                && program.and_then(AgentKind::parse) == Some(AgentKind::Claude)
+                && (!alternate_screen || claude_composer_focused())))
+    {
+        return encode(
+            &Keystroke {
+                modifiers: gpui::Modifiers { control: true, ..Default::default() },
+                key: key.to_owned(),
+                key_char: None,
+            },
+            mode,
+        );
     }
 
     // macOS supplies the layout/IME result in `key_char` while `key` is the
@@ -447,6 +462,14 @@ pub fn encode(ks: &Keystroke, mode: &TermMode) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    fn encode_for_program(
+        ks: &Keystroke,
+        mode: &TermMode,
+        program: Option<&str>,
+    ) -> Option<Vec<u8>> {
+        super::encode_for_program(ks, mode, program, || false)
+    }
+
     fn keystroke(key: &str) -> Keystroke {
         Keystroke { modifiers: gpui::Modifiers::default(), key: key.to_owned(), key_char: None }
     }
@@ -498,6 +521,69 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn macos_command_arrows_only_override_kitty_for_claude_on_the_primary_screen() {
+        // Claude Code pushes Kitty flags 5 (disambiguation and alternate keys).
+        let kitty = TermMode::DISAMBIGUATE_ESC_CODES | TermMode::REPORT_ALTERNATE_KEYS;
+        let macos = crate::platform::Platform::current() == crate::platform::Platform::MacOS;
+        for (arrow, control) in [("left", "ctrl-a"), ("right", "ctrl-e")] {
+            let command = Keystroke::parse(&format!("cmd-{arrow}")).unwrap();
+            let control = Keystroke::parse(control).unwrap();
+            for program in ["claude", "claude-code"] {
+                assert_eq!(
+                    encode_for_program(&command, &kitty, Some(program)),
+                    encode(if macos { &control } else { &command }, &kitty),
+                );
+            }
+            for program in [None, Some("vim"), Some("codex"), Some("claude-wrapper")] {
+                assert_eq!(encode_for_program(&command, &kitty, program), encode(&command, &kitty));
+            }
+            for mode in [
+                TermMode::empty(),
+                TermMode::ALT_SCREEN | TermMode::APP_CURSOR,
+                TermMode::ALT_SCREEN | TermMode::APP_CURSOR | kitty,
+            ] {
+                assert_eq!(
+                    encode_for_program(&command, &mode, Some("claude")),
+                    encode(&command, &mode)
+                );
+            }
+            for modifier in ["ctrl", "alt", "shift"] {
+                let command = Keystroke::parse(&format!("{modifier}-cmd-{arrow}")).unwrap();
+                assert_eq!(
+                    encode_for_program(&command, &kitty, Some("claude")),
+                    encode(&command, &kitty)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn macos_command_arrows_follow_the_focused_claude_composer_on_the_alternate_screen() {
+        let mode = TermMode::ALT_SCREEN
+            | TermMode::DISAMBIGUATE_ESC_CODES
+            | TermMode::REPORT_ALTERNATE_KEYS;
+        let macos = crate::platform::Platform::current() == crate::platform::Platform::MacOS;
+        for (command, control) in [("cmd-left", "ctrl-a"), ("cmd-right", "ctrl-e")] {
+            let command = Keystroke::parse(command).unwrap();
+            let control = Keystroke::parse(control).unwrap();
+            assert_eq!(
+                super::encode_for_program(&command, &mode, Some("claude"), || true),
+                encode(if macos { &control } else { &command }, &mode),
+            );
+            assert_eq!(
+                super::encode_for_program(&command, &mode, Some("claude"), || false),
+                encode(&command, &mode),
+            );
+            assert_eq!(
+                super::encode_for_program(&command, &mode, Some("vim"), || {
+                    panic!("must not inspect the composer for Vim")
+                }),
+                encode(&command, &mode),
+            );
         }
     }
 
